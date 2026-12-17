@@ -1,4 +1,5 @@
 <resources>
-    <string name="app_name">GitHub 更新器</string>
+    <string name="app_name">GitHub 收藏</string>
+    <string name="favorite_confirm_title">收藏项目</string>
     <string name="accessibility_service_description">用于自动点击安装按钮，实现无感安装应用更新。开启后，当有应用更新时，本服务会自动点击安装器中的"安装"按钮。</string>
 </resources>

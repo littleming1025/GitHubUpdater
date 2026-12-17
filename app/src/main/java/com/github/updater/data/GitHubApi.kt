@@ -149,4 +149,45 @@ object GitHubApi {
             null
         }
     }
+
+    /** 获取仓库完整详情（含星标数、语言、描述），用于收藏页展示。 */
+    suspend fun getRepoDetail(ownerRepo: String): RepoDetail? {
+        val body = get("/repos/$ownerRepo") ?: return null
+        return try {
+            val o = JSONObject(body)
+            RepoDetail(
+                owner = o.getJSONObject("owner").optString("login"),
+                repo = o.optString("name"),
+                fullName = o.optString("full_name"),
+                description = o.optString("description").ifEmpty { "" },
+                stars = o.optInt("stargazers_count"),
+                language = o.optString("language").ifEmpty { "" },
+                topics = parseTopics(o.optJSONArray("topics")),
+                homepage = o.optString("homepage").ifEmpty { "" }
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseTopics(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            list.add(arr.optString(i))
+        }
+        return list
+    }
 }
+
+/** 仓库完整详情。 */
+data class RepoDetail(
+    val owner: String,
+    val repo: String,
+    val fullName: String,
+    val description: String,
+    val stars: Int,
+    val language: String,
+    val topics: List<String>,
+    val homepage: String
+)

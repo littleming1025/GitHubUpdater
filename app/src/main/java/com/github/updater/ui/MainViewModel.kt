@@ -8,6 +8,7 @@ import com.github.updater.data.AppScanner
 import com.github.updater.data.GitHubApi
 import com.github.updater.data.Store
 import com.github.updater.model.AppUpdateStatus
+import com.github.updater.model.FavoriteProject
 import com.github.updater.model.UpdateState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +27,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _trackedApps = MutableStateFlow<List<com.github.updater.model.TrackedApp>>(emptyList())
     val trackedApps: StateFlow<List<com.github.updater.model.TrackedApp>> = _trackedApps.asStateFlow()
+
+    private val _favorites = MutableStateFlow<List<FavoriteProject>>(emptyList())
+    val favorites: StateFlow<List<FavoriteProject>> = _favorites.asStateFlow()
 
     private val _statuses = MutableStateFlow<Map<String, AppUpdateStatus>>(emptyMap())
     val statuses: StateFlow<Map<String, AppUpdateStatus>> = _statuses.asStateFlow()
@@ -52,6 +56,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         _trackedApps.value = Store.load(context)
+        _favorites.value = Store.loadFavorites(context)
         refreshInstalledApps()
     }
 
@@ -312,6 +317,167 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _message.value = "扫描出错: ${e.message}"
             } finally {
                 _isChecking.value = false
+            }
+        }
+    }
+
+    // ---------- 收藏项目管理 ----------
+
+    /** 从 Store 重新加载收藏列表（收藏确认页保存后调用）。 */
+    fun reloadFavorites() {
+        _favorites.value = Store.loadFavorites(context)
+    }
+
+    /** 添加收藏项目。 */
+    fun addFavorite(favorite: FavoriteProject) {
+        val list = _favorites.value.toMutableList()
+        // 去重
+        val existingIndex = list.indexOfFirst { it.owner == favorite.owner && it.repo == favorite.repo }
+        if (existingIndex >= 0) {
+            list[existingIndex] = favorite
+        } else {
+            list.add(favorite)
+        }
+        _favorites.value = list
+        Store.saveFavorites(context, list)
+    }
+
+    /** 移除收藏项目。 */
+    fun removeFavorite(favorite: FavoriteProject) {
+        val list = _favorites.value.filterNot { it.owner == favorite.owner && it.repo == favorite.repo }
+        _favorites.value = list
+        Store.saveFavorites(context, list)
+        // 同时移除对应的状态
+        val s = _statuses.value.toMutableMap()
+        s.remove(favorite.fullName)
+        _statuses.value = s
+    }
+
+    /** 标记/取消标记已安装。 */
+    fun setFavoriteInstalled(favorite: FavoriteProject, installed: Boolean, packageName: String = "", version: String = "") {
+        val list = _favorites.value.map {
+            if (it.owner == favorite.owner && it.repo == favorite.repo) {
+                it.copy(installed = installed, packageName = packageName, currentVersion = version)
+            } else it
+        }
+        _favorites.value = list
+        Store.saveFavorites(context, list)
+    }
+
+    /** 忽略/取消忽略收藏项目的更新。 */
+    fun setFavoriteIgnored(favorite: FavoriteProject, ignored: Boolean) {
+        val list = _favorites.value.map {
+            if (it.owner == favorite.owner && it.repo == favorite.repo) {
+                it.copy(ignored = ignored)
+            } else it
+        }
+        _favorites.value = list
+        Store.saveFavorites(context, list)
+    }
+
+    /** 检查单个收藏项目的更新。 */
+    fun checkFavoriteUpdate(favorite: FavoriteProject) {
+        viewModelScope.launch {
+            _isChecking.value = true
+            checkFavoriteOne(favorite)
+            _isChecking.value = false
+        }
+    }
+
+    /** 检查所有已安装收藏项目的更新。 */
+    fun checkAllFavoriteUpdates() {
+        val favorites = _favorites.value.filter { it.installed && !it.ignored }
+        if (favorites.isEmpty()) {
+            _message.value = "没有已安装的收藏项目需要检查"
+            return
+        }
+        viewModelScope.launch {
+            _isChecking.value = true
+            favorites.forEach { fav ->
+                checkFavoriteOne(fav)
+            }
+            _isChecking.value = false
+        }
+    }
+
+    private suspend fun checkFavoriteOne(favorite: FavoriteProject) {
+        // 如果已安装，先刷新当前版本
+        var currentVersion = favorite.currentVersion
+        if (favorite.installed && favorite.packageName.isNotBlank()) {
+            val installed = AppScanner.scan(context, includeSystem = false).find { it.packageName == favorite.packageName }
+            if (installed != null) {
+                currentVersion = installed.versionName
+                // 更新收藏记录
+                val list = _favorites.value.map {
+                    if (it.owner == favorite.owner && it.repo == favorite.repo) {
+                        it.copy(currentVersion = installed.versionName, installed = true)
+                    } else it
+                }
+                _favorites.value = list
+                Store.saveFavorites(context, list)
+            }
+        }
+
+        val ownerRepo = "${favorite.owner}/${favorite.repo}"
+        val release = GitHubApi.latestRelease(ownerRepo)
+        if (release == null) {
+            updateStatus(favorite.fullName, AppUpdateStatus(
+                app = com.github.updater.model.TrackedApp(
+                    packageName = favorite.packageName,
+                    appName = favorite.name,
+                    currentVersion = currentVersion,
+                    currentVersionCode = 0,
+                    repo = ownerRepo
+                ),
+                state = UpdateState.ERROR,
+                errorMessage = "未找到 release 或请求失败"
+            ))
+            return
+        }
+        val assets = GitHubApi.pickApkAssets(release, favorite.assetPattern)
+        val selected = assets.firstOrNull()
+        val hasUpdate = favorite.installed && isNewer(release.tagName, currentVersion)
+        val status = AppUpdateStatus(
+            app = com.github.updater.model.TrackedApp(
+                packageName = favorite.packageName,
+                appName = favorite.name,
+                currentVersion = currentVersion,
+                currentVersionCode = 0,
+                repo = ownerRepo
+            ),
+            state = if (hasUpdate) UpdateState.UPDATE_AVAILABLE else UpdateState.UP_TO_DATE,
+            latestTag = release.tagName,
+            latestVersion = release.name,
+            selectedAsset = selected,
+            checkedAt = System.currentTimeMillis()
+        )
+        updateStatus(favorite.fullName, status)
+    }
+
+    /** 下载收藏项目的 APK。 */
+    fun downloadFavoriteApk(favorite: FavoriteProject, onDownloaded: (File) -> Unit) {
+        val status = _statuses.value[favorite.fullName] ?: return
+        val asset = status.selectedAsset
+        if (asset == null) {
+            _message.value = "该版本没有可安装的 APK"
+            return
+        }
+        viewModelScope.launch {
+            _isInstalling.value = true
+            _downloadProgress.value = _downloadProgress.value + (favorite.fullName to 0)
+            try {
+                _message.value = "正在下载 ${asset.name}…"
+                val cacheDir = File(context.cacheDir, "apk")
+                if (!cacheDir.exists()) cacheDir.mkdirs()
+                val apkFile = File(cacheDir, asset.name)
+                downloadFile(asset.downloadUrl, apkFile, favorite.fullName)
+                _message.value = "下载完成，正在调起安装器…"
+                onDownloaded(apkFile)
+            } catch (e: Exception) {
+                _message.value = "下载出错: ${e.message}"
+            } finally {
+                _isInstalling.value = false
+                _downloadProgress.value = _downloadProgress.value - favorite.fullName
             }
         }
     }
