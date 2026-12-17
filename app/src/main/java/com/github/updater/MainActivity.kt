@@ -185,6 +185,9 @@ class MainActivity : AppCompatActivity() {
                 confirmIntent.putExtra(Intent.EXTRA_TEXT, text)
                 confirmIntent.data = intent.data
                 favoriteConfirmLauncher.launch(confirmIntent)
+            } else if (intent.action == Intent.ACTION_VIEW && data != null) {
+                // 非 GitHub 链接：提示用户
+                Toast.makeText(this, "该链接不是 GitHub 项目地址", Toast.LENGTH_SHORT).show()
             }
         }
     }

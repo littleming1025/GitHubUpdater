@@ -50,6 +50,12 @@ class FavoriteConfirmActivity : AppCompatActivity() {
         val sharedUrl = extractGithubUrl(intent)
         if (!sharedUrl.isNullOrBlank()) {
             binding.editUrl.setText(sharedUrl)
+        } else {
+            // 非 GitHub 链接：提示用户
+            val anyUrl = extractAnyUrl(intent)
+            if (!anyUrl.isNullOrBlank()) {
+                Toast.makeText(this, "该链接不是 GitHub 项目地址，请手动输入", Toast.LENGTH_LONG).show()
+            }
         }
 
         binding.editUrl.addTextChangedListener(object : TextWatcher {
@@ -98,6 +104,20 @@ class FavoriteConfirmActivity : AppCompatActivity() {
             val data = intent.dataString ?: return null
             val regex = Regex("""https?://github\.com/[\w.-]+/[\w.-]+""", RegexOption.IGNORE_CASE)
             return regex.find(data)?.value ?: data
+        }
+        return null
+    }
+
+    /** 从 Intent 中提取任意 URL（用于非 GitHub 链接的提示）。 */
+    private fun extractAnyUrl(intent: Intent?): String? {
+        if (intent == null) return null
+        if (intent.action == Intent.ACTION_SEND) {
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
+            val regex = Regex("""https?://[\w.-]+\.[a-z]{2,}(?:/[\w./-]*)?""", RegexOption.IGNORE_CASE)
+            return regex.find(text)?.value
+        }
+        if (intent.action == Intent.ACTION_VIEW) {
+            return intent.dataString
         }
         return null
     }
