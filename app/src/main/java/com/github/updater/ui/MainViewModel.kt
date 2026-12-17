@@ -1,0 +1,318 @@
+package com.github.updater.ui
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.github.updater.data.AppScanner
+import com.github.updater.data.GitHubApi
+import com.github.updater.data.Store
+import com.github.updater.model.AppUpdateStatus
+import com.github.updater.model.UpdateState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val context: Context = app
+
+    private val _trackedApps = MutableStateFlow<List<com.github.updater.model.TrackedApp>>(emptyList())
+    val trackedApps: StateFlow<List<com.github.updater.model.TrackedApp>> = _trackedApps.asStateFlow()
+
+    private val _statuses = MutableStateFlow<Map<String, AppUpdateStatus>>(emptyMap())
+    val statuses: StateFlow<Map<String, AppUpdateStatus>> = _statuses.asStateFlow()
+
+    private val _installedApps = MutableStateFlow<List<AppScanner.InstalledApp>>(emptyList())
+    val installedApps: StateFlow<List<AppScanner.InstalledApp>> = _installedApps.asStateFlow()
+
+    private val _isChecking = MutableStateFlow(false)
+    val isChecking: StateFlow<Boolean> = _isChecking.asStateFlow()
+
+    private val _isInstalling = MutableStateFlow(false)
+    val isInstalling: StateFlow<Boolean> = _isInstalling.asStateFlow()
+
+    private val _downloadProgress = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val downloadProgress: StateFlow<Map<String, Int>> = _downloadProgress.asStateFlow()
+
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+
+    private val downloader = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .build()
+
+    init {
+        _trackedApps.value = Store.load(context)
+        refreshInstalledApps()
+    }
+
+    fun refreshInstalledApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _installedApps.value = AppScanner.scan(context, includeSystem = false)
+        }
+    }
+
+    fun addTrackedApp(packageName: String) {
+        val installed = _installedApps.value.find { it.packageName == packageName } ?: return
+        val list = _trackedApps.value.toMutableList()
+        if (list.any { it.packageName == packageName }) return
+        list.add(AppScanner.toTracked(installed))
+        _trackedApps.value = list
+        Store.save(context, list)
+    }
+
+    fun removeTrackedApp(packageName: String) {
+        val list = _trackedApps.value.filterNot { it.packageName == packageName }
+        _trackedApps.value = list
+        Store.save(context, list)
+        val s = _statuses.value.toMutableMap()
+        s.remove(packageName)
+        _statuses.value = s
+    }
+
+    fun setRepo(packageName: String, repo: String) {
+        val list = _trackedApps.value.map {
+            if (it.packageName == packageName) it.copy(repo = repo) else it
+        }
+        _trackedApps.value = list
+        Store.save(context, list)
+    }
+
+    fun setAssetPattern(packageName: String, pattern: String) {
+        val list = _trackedApps.value.map {
+            if (it.packageName == packageName) it.copy(assetPattern = pattern) else it
+        }
+        _trackedApps.value = list
+        Store.save(context, list)
+    }
+
+    fun setEnabled(packageName: String, enabled: Boolean) {
+        val list = _trackedApps.value.map {
+            if (it.packageName == packageName) it.copy(enabled = enabled) else it
+        }
+        _trackedApps.value = list
+        Store.save(context, list)
+    }
+
+    fun consumeMessage() {
+        _message.value = null
+    }
+
+    /** 检查所有已配置仓库的应用更新。 */
+    fun checkUpdates() {
+        val apps = _trackedApps.value.filter { it.repo.isNotBlank() && it.enabled && !it.ignored }
+        if (apps.isEmpty()) {
+            _message.value = "没有配置 GitHub 仓库的应用"
+            return
+        }
+        viewModelScope.launch {
+            _isChecking.value = true
+            apps.forEach { app ->
+                checkOne(app)
+            }
+            _isChecking.value = false
+        }
+    }
+
+    /** 忽略/取消忽略应用更新。 */
+    fun setIgnored(packageName: String, ignored: Boolean) {
+        val list = _trackedApps.value.map {
+            if (it.packageName == packageName) it.copy(ignored = ignored) else it
+        }
+        _trackedApps.value = list
+        Store.save(context, list)
+    }
+
+    /** 获取已忽略的应用列表。 */
+    fun getIgnoredApps(): List<com.github.updater.model.TrackedApp> {
+        return _trackedApps.value.filter { it.ignored }
+    }
+
+    /** 检查单个应用更新。 */
+    fun checkOneApp(packageName: String) {
+        val app = _trackedApps.value.find { it.packageName == packageName } ?: return
+        if (app.repo.isBlank()) {
+            _message.value = "请先配置 GitHub 仓库"
+            return
+        }
+        viewModelScope.launch {
+            _isChecking.value = true
+            checkOne(app)
+            _isChecking.value = false
+        }
+    }
+
+    private suspend fun checkOne(app: com.github.updater.model.TrackedApp) {
+        // 先刷新当前安装版本（应用可能已更新）
+        val installed = AppScanner.scan(context, includeSystem = false).find { it.packageName == app.packageName }
+        val currentVersion = installed?.versionName ?: app.currentVersion
+        val currentVersionCode = installed?.versionCode ?: app.currentVersionCode
+
+        // 如果版本变了，更新 TrackedApp
+        if (currentVersion != app.currentVersion || currentVersionCode != app.currentVersionCode) {
+            val updatedApp = app.copy(currentVersion = currentVersion, currentVersionCode = currentVersionCode)
+            val list = _trackedApps.value.map { if (it.packageName == app.packageName) updatedApp else it }
+            _trackedApps.value = list
+            Store.save(context, list)
+        }
+
+        val ownerRepo = GitHubApi.normalizeRepo(app.repo)
+        if (ownerRepo == null) {
+            updateStatus(app.packageName, AppUpdateStatus(app, UpdateState.ERROR, errorMessage = "仓库格式无效"))
+            return
+        }
+        val release = GitHubApi.latestRelease(ownerRepo)
+        if (release == null) {
+            updateStatus(app.packageName, AppUpdateStatus(app, UpdateState.ERROR, errorMessage = "未找到 release 或请求失败"))
+            return
+        }
+        val assets = GitHubApi.pickApkAssets(release, app.assetPattern)
+        val selected = assets.firstOrNull()
+        val hasUpdate = isNewer(release.tagName, currentVersion)
+        val status = AppUpdateStatus(
+            app = app,
+            state = if (hasUpdate) UpdateState.UPDATE_AVAILABLE else UpdateState.UP_TO_DATE,
+            latestTag = release.tagName,
+            latestVersion = release.name,
+            selectedAsset = selected,
+            checkedAt = System.currentTimeMillis()
+        )
+        updateStatus(app.packageName, status)
+    }
+
+    private fun isNewer(latestTag: String, currentVersion: String): Boolean {
+        // 简单比较：去掉前缀 v，比较数字段
+        fun norm(s: String): List<Int> = s.trim().removePrefix("v").removePrefix("V")
+            .split('.', '-', '_').mapNotNull { it.trim().toIntOrNull() }
+        val latest = norm(latestTag)
+        val current = norm(currentVersion)
+        if (latest.isEmpty() || current.isEmpty()) return latestTag.isNotBlank() && latestTag != currentVersion
+        val maxLen = maxOf(latest.size, current.size)
+        for (i in 0 until maxLen) {
+            val l = latest.getOrElse(i) { 0 }
+            val c = current.getOrElse(i) { 0 }
+            if (l != c) return l > c
+        }
+        return false
+    }
+
+    private fun updateStatus(packageName: String, status: AppUpdateStatus) {
+        val map = _statuses.value.toMutableMap()
+        map[packageName] = status
+        _statuses.value = map
+    }
+
+    /** 下载 APK，下载完成后通过 onDownloaded 回调交给 Activity 调起系统安装器。 */
+    fun downloadApk(packageName: String, onDownloaded: (File) -> Unit) {
+        val status = _statuses.value[packageName] ?: return
+        val asset = status.selectedAsset
+        if (asset == null) {
+            _message.value = "该版本没有可安装的 APK"
+            return
+        }
+        viewModelScope.launch {
+            _isInstalling.value = true
+            _downloadProgress.value = _downloadProgress.value + (packageName to 0)
+            try {
+                _message.value = "正在下载 ${asset.name}…"
+                val cacheDir = File(context.cacheDir, "apk")
+                if (!cacheDir.exists()) cacheDir.mkdirs()
+                val apkFile = File(cacheDir, asset.name)
+                downloadFile(asset.downloadUrl, apkFile, packageName)
+                _message.value = "下载完成，正在调起安装器…"
+                onDownloaded(apkFile)
+            } catch (e: Exception) {
+                _message.value = "下载出错: ${e.message}"
+            } finally {
+                _isInstalling.value = false
+                _downloadProgress.value = _downloadProgress.value - packageName
+            }
+        }
+    }
+
+    private suspend fun downloadFile(url: String, target: File, packageName: String): Unit = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url).build()
+        downloader.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("下载失败 HTTP ${resp.code}")
+            val body = resp.body ?: throw RuntimeException("下载内容为空")
+            val totalBytes = body.contentLength()
+            target.outputStream().use { out ->
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var totalRead = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        out.write(buffer, 0, read)
+                        totalRead += read
+                        // 更新进度
+                        if (totalBytes > 0) {
+                            val progress = ((totalRead * 100) / totalBytes).toInt()
+                            _downloadProgress.value = _downloadProgress.value + (packageName to progress)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 自动扫描已安装应用，匹配 GitHub 开源项目。 */
+    fun autoScanGitHubApps() {
+        viewModelScope.launch {
+            _isChecking.value = true
+            _message.value = "正在扫描已安装应用…"
+            try {
+                val installed = AppScanner.scan(context, includeSystem = false)
+                val matched = mutableListOf<com.github.updater.model.TrackedApp>()
+                val existingPackages = _trackedApps.value.map { it.packageName }.toSet()
+
+                installed.forEach { app ->
+                    if (existingPackages.contains(app.packageName)) return@forEach
+                    // 尝试用应用名搜索 GitHub
+                    val repos = GitHubApi.searchRepos(app.appName, perPage = 3)
+                    // 简单匹配：仓库名包含应用名（不区分大小写）
+                    val match = repos.find { repo: com.github.updater.model.RepoInfo ->
+                        repo.repo.lowercase().contains(app.appName.lowercase()) ||
+                        repo.fullName.lowercase().contains(app.appName.lowercase())
+                    }
+                    if (match != null) {
+                        matched.add(
+                            com.github.updater.model.TrackedApp(
+                                packageName = app.packageName,
+                                appName = app.appName,
+                                currentVersion = app.versionName,
+                                currentVersionCode = app.versionCode,
+                                repo = match.fullName,
+                                assetPattern = "",
+                                enabled = true,
+                                ignored = false
+                            )
+                        )
+                    }
+                }
+
+                if (matched.isNotEmpty()) {
+                    val newList = _trackedApps.value + matched
+                    _trackedApps.value = newList
+                    Store.save(context, newList)
+                    _message.value = "自动发现 ${matched.size} 个 GitHub 开源应用"
+                } else {
+                    _message.value = "未发现新的 GitHub 开源应用"
+                }
+            } catch (e: Exception) {
+                _message.value = "扫描出错: ${e.message}"
+            } finally {
+                _isChecking.value = false
+            }
+        }
+    }
+}

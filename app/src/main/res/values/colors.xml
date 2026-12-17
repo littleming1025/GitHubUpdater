@@ -1,0 +1,30 @@
+<resources>
+    <!-- 主色：靛蓝（GitHub 风格） -->
+    <color name="primary">#4F46E5</color>
+    <color name="primary_dark">#4338CA</color>
+    <color name="primary_container">#E0E7FF</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="secondary">#0EA5E9</color>
+    <!-- 中性色 -->
+    <color name="surface">#F1F5F9</color>
+    <color name="card">#FFFFFF</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="text_hint">#94A3B8</color>
+    <color name="divider">#E2E8F0</color>
+    <!-- 语义色 -->
+    <color name="success">#16A34A</color>
+    <color name="success_container">#DCFCE7</color>
+    <color name="warning">#D97706</color>
+    <color name="warning_container">#FEF3C7</color>
+    <color name="danger">#DC2626</color>
+    <color name="danger_container">#FEE2E2</color>
+    <color name="info">#0284C7</color>
+    <color name="info_container">#E0F2FE</color>
+    <!-- 更新徽标 -->
+    <color name="badge_update">#EF4444</color>
+    <!-- 顶部栏 -->
+    <color name="toolbar_bg">#FFFFFF</color>
+    <color name="toolbar_text">#0F172A</color>
+    <color name="toolbar_icon">#64748B</color>
+</resources>
