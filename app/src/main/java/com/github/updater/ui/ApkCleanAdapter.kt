@@ -22,6 +22,13 @@ class ApkCleanAdapter(
         notifyDataSetChanged()
     }
 
+    fun selectAll() {
+        selected.clear()
+        selected.addAll(files)
+        onSelectionChanged(selected.toSet())
+        notifyDataSetChanged()
+    }
+
     fun getSelected(): Set<File> = selected.toSet()
 
     inner class VH(val binding: ItemApkBinding) : RecyclerView.ViewHolder(binding.root)

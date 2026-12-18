@@ -246,20 +246,24 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             viewModel.favorites.collect { favorites ->
-                favoriteAdapter.submit(favorites, viewModel.statuses.value, viewModel.downloadProgress.value)
+                // 收藏页只显示未安装的项目
+                val uninstalledFavorites = favorites.filter { !it.installed }
+                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, viewModel.downloadProgress.value)
                 if (showingFavorites) updateEmptyState()
             }
         }
         lifecycleScope.launch {
             viewModel.statuses.collect {
                 appAdapter.submit(viewModel.trackedApps.value, it, viewModel.downloadProgress.value)
-                favoriteAdapter.submit(viewModel.favorites.value, it, viewModel.downloadProgress.value)
+                val uninstalledFavorites = viewModel.favorites.value.filter { !it.installed }
+                favoriteAdapter.submit(uninstalledFavorites, it, viewModel.downloadProgress.value)
             }
         }
         lifecycleScope.launch {
             viewModel.downloadProgress.collect {
                 appAdapter.submit(viewModel.trackedApps.value, viewModel.statuses.value, it)
-                favoriteAdapter.submit(viewModel.favorites.value, viewModel.statuses.value, it)
+                val uninstalledFavorites = viewModel.favorites.value.filter { !it.installed }
+                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, it)
             }
         }
         lifecycleScope.launch {
@@ -334,8 +338,10 @@ class MainActivity : AppCompatActivity() {
         var currentQuery = ""
 
         fun applyFilter(apps: List<com.github.updater.data.AppScanner.InstalledApp>) {
-            val filtered = if (currentQuery.isEmpty()) apps
-            else apps.filter {
+            // 过滤掉系统应用
+            val nonSystemApps = apps.filter { !it.isSystem }
+            val filtered = if (currentQuery.isEmpty()) nonSystemApps
+            else nonSystemApps.filter {
                 it.appName.lowercase().contains(currentQuery) || it.packageName.lowercase().contains(currentQuery)
             }
             adapter.submit(filtered)
@@ -497,23 +503,14 @@ class MainActivity : AppCompatActivity() {
         val apkDir = File(cacheDir, "apk")
         val apkFiles = apkDir.listFiles()?.filter { it.isFile && it.name.endsWith(".apk", ignoreCase = true) } ?: emptyList()
 
-        val allSelected = mutableSetOf<File>()
         val adapter = ApkCleanAdapter { selected ->
-            allSelected.clear()
-            allSelected.addAll(selected)
             updateCleanSummary(dialogBinding, apkFiles, selected)
         }
 
         dialogBinding.recyclerApks.layoutManager = LinearLayoutManager(this)
         dialogBinding.recyclerApks.adapter = adapter
         adapter.submit(apkFiles)
-
-        // 全选
-        apkFiles.forEach { allSelected.add(it) }
-        // 需要重新绑定以更新 checkbox 状态
-        adapter.submit(apkFiles)
-
-        updateCleanSummary(dialogBinding, apkFiles, allSelected)
+        adapter.selectAll()
 
         dialogBinding.txtEmpty.visibility = if (apkFiles.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
 
@@ -523,7 +520,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("删除全部") { _, _ ->
                 var deletedCount = 0
                 var freedBytes = 0L
-                apkFiles.forEach { file ->
+                adapter.getSelected().forEach { file ->
                     try {
                         freedBytes += file.length()
                         file.delete()
@@ -684,8 +681,10 @@ class MainActivity : AppCompatActivity() {
 
         var currentQuery = ""
         fun applyFilter(apps: List<com.github.updater.data.AppScanner.InstalledApp>) {
-            val filtered = if (currentQuery.isEmpty()) apps
-            else apps.filter {
+            // 过滤掉系统应用
+            val nonSystemApps = apps.filter { !it.isSystem }
+            val filtered = if (currentQuery.isEmpty()) nonSystemApps
+            else nonSystemApps.filter {
                 it.appName.lowercase().contains(currentQuery) || it.packageName.lowercase().contains(currentQuery)
             }
             adapter.submit(filtered)
