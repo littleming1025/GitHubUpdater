@@ -114,6 +114,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 检查所有已配置仓库的应用更新。 */
     fun checkUpdates() {
+        // 先刷新已安装应用列表，确保版本信息是最新的
+        refreshInstalledApps()
         val apps = _trackedApps.value.filter { it.repo.isNotBlank() && it.enabled && !it.ignored }
         if (apps.isEmpty()) {
             _message.value = "没有配置 GitHub 仓库的应用"
@@ -151,6 +153,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             _isChecking.value = true
+            // 先刷新已安装应用列表
+            refreshInstalledApps()
             checkOne(app)
             _isChecking.value = false
         }
@@ -386,6 +390,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 检查所有已安装收藏项目的更新。 */
     fun checkAllFavoriteUpdates() {
+        // 先刷新已安装应用列表，确保版本信息是最新的
+        refreshInstalledApps()
         val favorites = _favorites.value.filter { it.installed && !it.ignored }
         if (favorites.isEmpty()) {
             _message.value = "没有已安装的收藏项目需要检查"
