@@ -21,20 +21,44 @@ object GitHubApi {
 
     private const val API = "https://api.github.com"
 
+    /** 当前使用的 GitHub Token（为空则不带认证）。 */
+    var token: String = ""
+
     private suspend fun get(path: String): String? = withContext(Dispatchers.IO) {
-        try {
-            val req = Request.Builder()
-                .url(API + path)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "GitHubUpdater-App")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                resp.body?.string()
+        var lastError: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(API + path)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "GitHubUpdater-App")
+                if (token.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $token")
+                }
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (resp.code == 404) return@withContext null  // 仓库不存在或无 release
+                        if (resp.code == 401) {
+                            throw RuntimeException("Token 无效（401），请检查是否使用了 ghp_ 开头的 Personal Access Token")
+                        }
+                        if (resp.code == 403 && token.isBlank()) {
+                            throw RuntimeException("API 限流（未认证），请在设置中配置 GitHub Token")
+                        }
+                        if (resp.code == 403) {
+                            throw RuntimeException("API 限流或 Token 权限不足")
+                        }
+                        lastError = RuntimeException("HTTP ${resp.code}")
+                        return@repeat
+                    }
+                    return@withContext resp.body?.string()
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < 2) kotlinx.coroutines.delay(1000L * (attempt + 1))  // 重试延迟
             }
-        } catch (_: Exception) {
-            null
         }
+        // 3 次都失败，抛出异常让上层知道是网络错误
+        throw lastError ?: RuntimeException("请求失败")
     }
 
     /** 解析 "owner/repo" 或完整 URL，返回 owner/repo。 */
@@ -48,9 +72,13 @@ object GitHubApi {
         return null
     }
 
-    /** 获取仓库最新 release（含 assets）。返回 null 表示无 release 或请求失败。 */
+    /** 获取仓库最新 release（含 assets）。返回 null 表示无 release；抛出异常表示网络错误。 */
     suspend fun latestRelease(ownerRepo: String): ReleaseInfo? {
-        val body = get("/repos/$ownerRepo/releases/latest") ?: return null
+        val body = try {
+            get("/repos/$ownerRepo/releases/latest")
+        } catch (e: Exception) {
+            throw e  // 网络错误，让上层处理
+        } ?: return null  // 404，无 release
         return try {
             val o = JSONObject(body)
             parseRelease(o)

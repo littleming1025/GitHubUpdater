@@ -49,7 +49,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var favoriteAdapter: FavoriteAdapter
 
     /** 当前选中的底部导航标签：true = 收藏，false = 更新。 */
-    private var showingFavorites = true
+    private var showingFavorites = false
 
     /** 安装未知应用权限的设置页回调。 */
     private val installPermissionLauncher =
@@ -148,7 +148,7 @@ class MainActivity : AppCompatActivity() {
                 else -> false
             }
         }
-        binding.bottomNav.selectedItemId = R.id.nav_favorites
+        binding.bottomNav.selectedItemId = R.id.nav_updates
 
         binding.fabAdd.setOnClickListener {
             if (showingFavorites) {
@@ -240,7 +240,7 @@ class MainActivity : AppCompatActivity() {
     private fun observeViewModel() {
         lifecycleScope.launch {
             viewModel.trackedApps.collect { apps ->
-                appAdapter.submit(apps, viewModel.statuses.value, viewModel.downloadProgress.value)
+                appAdapter.submit(apps, viewModel.statuses.value, viewModel.downloadProgress.value, viewModel.checkingItems.value, viewModel.downloadedApks.value)
                 if (!showingFavorites) updateEmptyState()
             }
         }
@@ -248,22 +248,36 @@ class MainActivity : AppCompatActivity() {
             viewModel.favorites.collect { favorites ->
                 // 收藏页只显示未安装的项目
                 val uninstalledFavorites = favorites.filter { !it.installed }
-                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, viewModel.downloadProgress.value)
+                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, viewModel.downloadProgress.value, viewModel.checkingItems.value, viewModel.downloadedApks.value)
                 if (showingFavorites) updateEmptyState()
             }
         }
         lifecycleScope.launch {
             viewModel.statuses.collect {
-                appAdapter.submit(viewModel.trackedApps.value, it, viewModel.downloadProgress.value)
+                appAdapter.submit(viewModel.trackedApps.value, it, viewModel.downloadProgress.value, viewModel.checkingItems.value, viewModel.downloadedApks.value)
                 val uninstalledFavorites = viewModel.favorites.value.filter { !it.installed }
-                favoriteAdapter.submit(uninstalledFavorites, it, viewModel.downloadProgress.value)
+                favoriteAdapter.submit(uninstalledFavorites, it, viewModel.downloadProgress.value, viewModel.checkingItems.value, viewModel.downloadedApks.value)
             }
         }
         lifecycleScope.launch {
             viewModel.downloadProgress.collect {
-                appAdapter.submit(viewModel.trackedApps.value, viewModel.statuses.value, it)
+                appAdapter.submit(viewModel.trackedApps.value, viewModel.statuses.value, it, viewModel.checkingItems.value, viewModel.downloadedApks.value)
                 val uninstalledFavorites = viewModel.favorites.value.filter { !it.installed }
-                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, it)
+                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, it, viewModel.checkingItems.value, viewModel.downloadedApks.value)
+            }
+        }
+        lifecycleScope.launch {
+            viewModel.checkingItems.collect {
+                appAdapter.submit(viewModel.trackedApps.value, viewModel.statuses.value, viewModel.downloadProgress.value, it, viewModel.downloadedApks.value)
+                val uninstalledFavorites = viewModel.favorites.value.filter { !it.installed }
+                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, viewModel.downloadProgress.value, it, viewModel.downloadedApks.value)
+            }
+        }
+        lifecycleScope.launch {
+            viewModel.downloadedApks.collect {
+                appAdapter.submit(viewModel.trackedApps.value, viewModel.statuses.value, viewModel.downloadProgress.value, viewModel.checkingItems.value, it)
+                val uninstalledFavorites = viewModel.favorites.value.filter { !it.installed }
+                favoriteAdapter.submit(uninstalledFavorites, viewModel.statuses.value, viewModel.downloadProgress.value, viewModel.checkingItems.value, it)
             }
         }
         lifecycleScope.launch {
@@ -281,8 +295,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 下载 APK 并调起系统安装器。 */
+    /** 下载或安装 APK。 */
     private fun startUpdate(packageName: String) {
+        // 如果已下载，直接安装
+        val downloaded = viewModel.getDownloadedApk(packageName)
+        if (downloaded != null) {
+            installApk(downloaded)
+            return
+        }
         // Android 8+ 需要本应用拥有「安装未知应用」权限
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             AlertDialog.Builder(this)
@@ -297,9 +317,7 @@ class MainActivity : AppCompatActivity() {
                 .show()
             return
         }
-        viewModel.downloadApk(packageName) { apkFile ->
-            installApk(apkFile)
-        }
+        viewModel.downloadApk(packageName)
     }
 
     private fun installApk(apkFile: File) {
@@ -337,11 +355,20 @@ class MainActivity : AppCompatActivity() {
 
         var currentQuery = ""
 
+        // 系统包名前缀黑名单
+        val systemPrefixes = listOf("com.android", "com.miui", "com.xiaomi", "android", "com.qualcomm", "com.mediatek")
+
         fun applyFilter(apps: List<com.github.updater.data.AppScanner.InstalledApp>) {
-            // 过滤掉系统应用
-            val nonSystemApps = apps.filter { !it.isSystem }
-            val filtered = if (currentQuery.isEmpty()) nonSystemApps
-            else nonSystemApps.filter {
+            // 已添加过的包名集合
+            val addedPackages = viewModel.trackedApps.value.map { it.packageName }.toSet()
+            // 过滤：非系统应用 + 排除系统包名前缀 + 排除已添加的
+            val candidates = apps.filter { app ->
+                !app.isSystem &&
+                systemPrefixes.none { app.packageName.startsWith(it) } &&
+                !addedPackages.contains(app.packageName)
+            }
+            val filtered = if (currentQuery.isEmpty()) candidates
+            else candidates.filter {
                 it.appName.lowercase().contains(currentQuery) || it.packageName.lowercase().contains(currentQuery)
             }
             adapter.submit(filtered)
@@ -419,6 +446,31 @@ class MainActivity : AppCompatActivity() {
             .setTitle("高级设置")
             .setView(dialogBinding.root)
             .create()
+
+        // 加载已保存的 Token 和 Client ID
+        val savedToken = com.github.updater.data.Store.loadToken(this)
+        dialogBinding.editToken.setText(savedToken)
+        val savedClientId = com.github.updater.data.Store.loadClientId(this)
+        dialogBinding.editClientId.setText(savedClientId)
+
+        dialogBinding.btnSaveToken.setOnClickListener {
+            val token = dialogBinding.editToken.text?.toString()?.trim() ?: ""
+            if (token.startsWith("ghu_") || token.startsWith("gho_") || token.startsWith("ghs_")) {
+                Toast.makeText(this, "警告：这不是 Personal Access Token（ghp_ 开头），API 请求会返回 401", Toast.LENGTH_LONG).show()
+            }
+            viewModel.setToken(token)
+            Toast.makeText(this, if (token.isEmpty()) "Token 已清除" else "Token 已保存", Toast.LENGTH_SHORT).show()
+            dialog.dismiss()
+        }
+
+        // OAuth 设备码登录
+        dialogBinding.btnOAuthLogin.setOnClickListener {
+            // 先保存 Client ID
+            val clientId = dialogBinding.editClientId.text?.toString()?.trim() ?: ""
+            com.github.updater.data.Store.saveClientId(this, clientId)
+            com.github.updater.data.GitHubOAuth.clientId = clientId
+            startOAuthLogin(dialogBinding)
+        }
 
         dialogBinding.btnFullScan.setOnClickListener {
             viewModel.autoScanGitHubApps()
@@ -626,8 +678,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 下载收藏项目的 APK 并调起安装器。 */
+    /** 下载或安装收藏项目的 APK。 */
     private fun startFavoriteUpdate(fav: FavoriteProject) {
+        // 如果已下载，直接安装
+        val downloaded = viewModel.getDownloadedApk(fav.fullName)
+        if (downloaded != null) {
+            installApk(downloaded)
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             AlertDialog.Builder(this)
                 .setTitle("需要安装权限")
@@ -641,9 +699,7 @@ class MainActivity : AppCompatActivity() {
                 .show()
             return
         }
-        viewModel.downloadFavoriteApk(fav) { apkFile ->
-            installApk(apkFile)
-        }
+        viewModel.downloadFavoriteApk(fav)
     }
 
     /** 确认移除收藏项目。 */
@@ -680,11 +736,13 @@ class MainActivity : AppCompatActivity() {
         dialogBinding.recyclerInstalled.adapter = adapter
 
         var currentQuery = ""
+        val systemPrefixes = listOf("com.android", "com.miui", "com.xiaomi", "android", "com.qualcomm", "com.mediatek")
         fun applyFilter(apps: List<com.github.updater.data.AppScanner.InstalledApp>) {
-            // 过滤掉系统应用
-            val nonSystemApps = apps.filter { !it.isSystem }
-            val filtered = if (currentQuery.isEmpty()) nonSystemApps
-            else nonSystemApps.filter {
+            val candidates = apps.filter { app ->
+                !app.isSystem && systemPrefixes.none { app.packageName.startsWith(it) }
+            }
+            val filtered = if (currentQuery.isEmpty()) candidates
+            else candidates.filter {
                 it.appName.lowercase().contains(currentQuery) || it.packageName.lowercase().contains(currentQuery)
             }
             adapter.submit(filtered)
@@ -722,5 +780,44 @@ class MainActivity : AppCompatActivity() {
         val newIgnored = !fav.ignored
         viewModel.setFavoriteIgnored(fav, newIgnored)
         Toast.makeText(this, if (newIgnored) "已忽略更新" else "已取消忽略", Toast.LENGTH_SHORT).show()
+    }
+
+    /** 启动 GitHub OAuth 设备码登录流程。 */
+    private fun startOAuthLogin(dialogBinding: DialogAdvancedBinding) {
+        val clientId = dialogBinding.editClientId.text?.toString()?.trim() ?: ""
+        if (clientId.isBlank()) {
+            Toast.makeText(this, "请先填写 OAuth App Client ID", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        dialogBinding.txtOAuthStatus.visibility = View.VISIBLE
+        dialogBinding.txtOAuthStatus.text = "正在请求设备码…"
+
+        lifecycleScope.launch {
+            val deviceCode = com.github.updater.data.GitHubOAuth.requestDeviceCode()
+            if (deviceCode == null) {
+                dialogBinding.txtOAuthStatus.text = "请求设备码失败，请检查 Client ID 是否正确，以及 App 是否启用了 Device Flow"
+                return@launch
+            }
+
+            // 打开浏览器授权页
+            val webUri = Uri.parse(deviceCode.verificationUri)
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, webUri))
+            } catch (_: Exception) {}
+
+            // 显示用户码，等待授权
+            dialogBinding.txtOAuthStatus.text = "浏览器已打开授权页\n请在网页中输入代码：${deviceCode.userCode}\n\n等待授权中…"
+            val result = com.github.updater.data.GitHubOAuth.pollForToken(deviceCode.deviceCode, deviceCode.interval)
+
+            if (result.accessToken != null) {
+                viewModel.setToken(result.accessToken)
+                dialogBinding.editToken.setText(result.accessToken)
+                dialogBinding.txtOAuthStatus.text = "授权成功！Token 已保存"
+                Toast.makeText(this@MainActivity, "GitHub 授权成功", Toast.LENGTH_SHORT).show()
+            } else {
+                dialogBinding.txtOAuthStatus.text = "授权失败：${result.errorDescription ?: result.error ?: "未知错误"}"
+            }
+        }
     }
 }

@@ -11,6 +11,32 @@ object Store {
     private const val PREF = "github_updater"
     private const val KEY_APPS = "tracked_apps"
     private const val KEY_FAVORITES = "favorite_projects"
+    private const val KEY_TOKEN = "github_token"
+    private const val KEY_CLIENT_ID = "github_client_id"
+
+    // ---------- GitHub Token ----------
+
+    fun loadToken(context: Context): String {
+        return context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getString(KEY_TOKEN, "") ?: ""
+    }
+
+    fun saveToken(context: Context, token: String) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit().putString(KEY_TOKEN, token.trim()).apply()
+    }
+
+    // ---------- GitHub OAuth Client ID ----------
+
+    fun loadClientId(context: Context): String {
+        return context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getString(KEY_CLIENT_ID, "") ?: ""
+    }
+
+    fun saveClientId(context: Context, clientId: String) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit().putString(KEY_CLIENT_ID, clientId.trim()).apply()
+    }
 
     fun load(context: Context): MutableList<TrackedApp> {
         val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)

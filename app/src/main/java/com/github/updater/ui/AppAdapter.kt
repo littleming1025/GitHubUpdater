@@ -21,11 +21,15 @@ class AppAdapter(
     private var apps: List<TrackedApp> = emptyList()
     private var statuses: Map<String, AppUpdateStatus> = emptyMap()
     private var downloadProgress: Map<String, Int> = emptyMap()
+    private var checkingItems: Set<String> = emptySet()
+    private var downloadedApks: Map<String, String> = emptyMap()
 
     /** 提交数据：过滤已忽略的应用，有更新的排前面。 */
-    fun submit(apps: List<TrackedApp>, statuses: Map<String, AppUpdateStatus>, downloadProgress: Map<String, Int> = emptyMap()) {
+    fun submit(apps: List<TrackedApp>, statuses: Map<String, AppUpdateStatus>, downloadProgress: Map<String, Int> = emptyMap(), checkingItems: Set<String> = emptySet(), downloadedApks: Map<String, String> = emptyMap()) {
         this.statuses = statuses
         this.downloadProgress = downloadProgress
+        this.checkingItems = checkingItems
+        this.downloadedApks = downloadedApks
         // 过滤掉已忽略的应用
         this.apps = apps.filter { !it.ignored }.sortedWith(
             compareBy<TrackedApp> { app ->
@@ -92,9 +96,14 @@ class AppAdapter(
                 b.btnUpdate.visibility = View.VISIBLE
                 // 检查是否正在下载
                 val progress = downloadProgress[app.packageName]
+                val isDownloaded = downloadedApks.containsKey(app.packageName)
                 if (progress != null) {
                     b.btnUpdate.text = "下载中 ${progress}%"
                     b.btnUpdate.isEnabled = false
+                } else if (isDownloaded) {
+                    b.btnUpdate.text = "安装"
+                    b.btnUpdate.isEnabled = true
+                    b.btnUpdate.setOnClickListener { onUpdate(app.packageName) }
                 } else {
                     b.btnUpdate.text = "更新"
                     b.btnUpdate.isEnabled = true
@@ -131,6 +140,9 @@ class AppAdapter(
 
         // 单个应用刷新按钮
         b.btnRefreshOne.setOnClickListener { onRefreshOne(app.packageName) }
+
+        // 检查中进度条
+        b.progressChecking.visibility = if (checkingItems.contains(app.packageName)) View.VISIBLE else View.GONE
 
         // 点击卡片空白区域（除按钮外）跳转 GitHub 页面
         b.cardApp.setOnClickListener { onGitHub(app.packageName) }

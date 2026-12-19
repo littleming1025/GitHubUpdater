@@ -22,11 +22,15 @@ class FavoriteAdapter(
     private var favorites: List<FavoriteProject> = emptyList()
     private var statuses: Map<String, AppUpdateStatus> = emptyMap()
     private var downloadProgress: Map<String, Int> = emptyMap()
+    private var checkingItems: Set<String> = emptySet()
+    private var downloadedApks: Map<String, String> = emptyMap()
 
-    fun submit(favorites: List<FavoriteProject>, statuses: Map<String, AppUpdateStatus> = emptyMap(), downloadProgress: Map<String, Int> = emptyMap()) {
+    fun submit(favorites: List<FavoriteProject>, statuses: Map<String, AppUpdateStatus> = emptyMap(), downloadProgress: Map<String, Int> = emptyMap(), checkingItems: Set<String> = emptySet(), downloadedApks: Map<String, String> = emptyMap()) {
         this.favorites = favorites
         this.statuses = statuses
         this.downloadProgress = downloadProgress
+        this.checkingItems = checkingItems
+        this.downloadedApks = downloadedApks
         notifyDataSetChanged()
     }
 
@@ -90,9 +94,14 @@ class FavoriteAdapter(
                 b.txtStatus.setTextColor(ctx.getColor(R.color.warning))
                 b.btnUpdate.visibility = View.VISIBLE
                 val progress = downloadProgress[fav.fullName]
+                val isDownloaded = downloadedApks.containsKey(fav.fullName)
                 if (progress != null) {
                     b.btnUpdate.text = "下载中 ${progress}%"
                     b.btnUpdate.isEnabled = false
+                } else if (isDownloaded) {
+                    b.btnUpdate.text = "安装"
+                    b.btnUpdate.isEnabled = true
+                    b.btnUpdate.setOnClickListener { onUpdate(fav) }
                 } else {
                     b.btnUpdate.text = "更新"
                     b.btnUpdate.isEnabled = true
@@ -129,6 +138,9 @@ class FavoriteAdapter(
 
         // 检查按钮
         b.btnCheck.setOnClickListener { onCheckUpdate(fav) }
+
+        // 检查中进度条
+        b.progressChecking.visibility = if (checkingItems.contains(fav.fullName)) View.VISIBLE else View.GONE
 
         // 点击卡片空白区域跳转 GitHub
         b.cardFavorite.setOnClickListener { onOpenGitHub(fav) }

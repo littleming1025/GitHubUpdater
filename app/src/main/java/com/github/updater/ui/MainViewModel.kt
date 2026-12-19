@@ -49,15 +49,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
+    /** 正在检查中的项（packageName 或 fullName），用于显示加载动画。 */
+    private val _checkingItems = MutableStateFlow<Set<String>>(emptySet())
+    val checkingItems: StateFlow<Set<String>> = _checkingItems.asStateFlow()
+
+    /** 已下载完成的 APK（key = packageName 或 fullName，value = 文件路径）。 */
+    private val _downloadedApks = MutableStateFlow<Map<String, String>>(emptyMap())
+    val downloadedApks: StateFlow<Map<String, String>> = _downloadedApks.asStateFlow()
+
     private val downloader = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
     init {
+        GitHubApi.token = Store.loadToken(context)
         _trackedApps.value = Store.load(context)
         _favorites.value = Store.loadFavorites(context)
         refreshInstalledApps()
+        scanDownloadedApks()
+    }
+
+    /** 更新 GitHub Token。 */
+    fun setToken(token: String) {
+        GitHubApi.token = token
+        Store.saveToken(context, token)
     }
 
     fun refreshInstalledApps() {
@@ -67,7 +83,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addTrackedApp(packageName: String) {
-        val installed = _installedApps.value.find { it.packageName == packageName } ?: return
+        val installed = AppScanner.findInstalled(_installedApps.value, packageName) ?: return
         val list = _trackedApps.value.toMutableList()
         if (list.any { it.packageName == packageName }) return
         list.add(AppScanner.toTracked(installed))
@@ -114,15 +130,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 检查所有已配置仓库的应用更新。 */
     fun checkUpdates() {
-        // 先刷新已安装应用列表，确保版本信息是最新的
-        refreshInstalledApps()
-        val apps = _trackedApps.value.filter { it.repo.isNotBlank() && it.enabled && !it.ignored }
-        if (apps.isEmpty()) {
-            _message.value = "没有配置 GitHub 仓库的应用"
-            return
-        }
         viewModelScope.launch {
             _isChecking.value = true
+            // 先刷新已安装应用列表，确保版本信息是最新的
+            refreshInstalledApps()
+            // 等待刷新完成
+            kotlinx.coroutines.delay(500)
+            val apps = _trackedApps.value.filter { it.repo.isNotBlank() && it.enabled && !it.ignored }
+            if (apps.isEmpty()) {
+                _message.value = "没有配置 GitHub 仓库的应用"
+                _isChecking.value = false
+                return@launch
+            }
             apps.forEach { app ->
                 checkOne(app)
             }
@@ -161,14 +180,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun checkOne(app: com.github.updater.model.TrackedApp) {
+        _checkingItems.value = _checkingItems.value + app.packageName
         // 先刷新当前安装版本（应用可能已更新）
-        val installed = AppScanner.scan(context, includeSystem = false).find { it.packageName == app.packageName }
+        val installed = AppScanner.findInstalled(AppScanner.scan(context, includeSystem = false), app.packageName)
+        if (installed == null) {
+            // 包名匹配不到，尝试用应用名模糊搜索
+            val allInstalled = AppScanner.scan(context, includeSystem = false)
+            val fuzzyMatch = allInstalled.find { it.appName.contains(app.appName, ignoreCase = true) }
+            if (fuzzyMatch != null) {
+                _message.value = "提示：${app.appName} 包名不匹配，使用 ${fuzzyMatch.packageName}"
+            }
+        }
         val currentVersion = installed?.versionName ?: app.currentVersion
         val currentVersionCode = installed?.versionCode ?: app.currentVersionCode
 
         // 如果版本变了，更新 TrackedApp
+        var updatedApp = app
         if (currentVersion != app.currentVersion || currentVersionCode != app.currentVersionCode) {
-            val updatedApp = app.copy(currentVersion = currentVersion, currentVersionCode = currentVersionCode)
+            updatedApp = app.copy(currentVersion = currentVersion, currentVersionCode = currentVersionCode)
             val list = _trackedApps.value.map { if (it.packageName == app.packageName) updatedApp else it }
             _trackedApps.value = list
             Store.save(context, list)
@@ -176,19 +205,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val ownerRepo = GitHubApi.normalizeRepo(app.repo)
         if (ownerRepo == null) {
-            updateStatus(app.packageName, AppUpdateStatus(app, UpdateState.ERROR, errorMessage = "仓库格式无效"))
+            updateStatus(app.packageName, AppUpdateStatus(updatedApp, UpdateState.ERROR, errorMessage = "仓库格式无效"))
             return
         }
-        val release = GitHubApi.latestRelease(ownerRepo)
+        val release = try {
+            GitHubApi.latestRelease(ownerRepo)
+        } catch (e: Exception) {
+            updateStatus(app.packageName, AppUpdateStatus(updatedApp, UpdateState.ERROR, errorMessage = "网络错误: ${e.message ?: "请求失败"}"))
+            return
+        }
         if (release == null) {
-            updateStatus(app.packageName, AppUpdateStatus(app, UpdateState.ERROR, errorMessage = "未找到 release 或请求失败"))
+            updateStatus(app.packageName, AppUpdateStatus(updatedApp, UpdateState.ERROR, errorMessage = "该仓库没有发布 release"))
             return
         }
         val assets = GitHubApi.pickApkAssets(release, app.assetPattern)
         val selected = assets.firstOrNull()
         val hasUpdate = isNewer(release.tagName, currentVersion)
         val status = AppUpdateStatus(
-            app = app,
+            app = updatedApp,
             state = if (hasUpdate) UpdateState.UPDATE_AVAILABLE else UpdateState.UP_TO_DATE,
             latestTag = release.tagName,
             latestVersion = release.name,
@@ -196,6 +230,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             checkedAt = System.currentTimeMillis()
         )
         updateStatus(app.packageName, status)
+        _checkingItems.value = _checkingItems.value - app.packageName
     }
 
     private fun isNewer(latestTag: String, currentVersion: String): Boolean {
@@ -220,12 +255,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _statuses.value = map
     }
 
-    /** 下载 APK，下载完成后通过 onDownloaded 回调交给 Activity 调起系统安装器。 */
-    fun downloadApk(packageName: String, onDownloaded: (File) -> Unit) {
+    /** 下载 APK，下载完成后标记为已下载（不自动调起安装器）。 */
+    fun downloadApk(packageName: String) {
         val status = _statuses.value[packageName] ?: return
         val asset = status.selectedAsset
         if (asset == null) {
             _message.value = "该版本没有可安装的 APK"
+            return
+        }
+        // 如果已下载且文件还在，直接返回
+        val existing = _downloadedApks.value[packageName]
+        if (existing != null && File(existing).exists()) {
+            _message.value = "已下载，点击安装即可"
             return
         }
         viewModelScope.launch {
@@ -233,17 +274,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _downloadProgress.value = _downloadProgress.value + (packageName to 0)
             try {
                 _message.value = "正在下载 ${asset.name}…"
-                val cacheDir = File(context.cacheDir, "apk")
-                if (!cacheDir.exists()) cacheDir.mkdirs()
-                val apkFile = File(cacheDir, asset.name)
+                val apkDir = File(context.filesDir, "apk")
+                if (!apkDir.exists()) apkDir.mkdirs()
+                val apkFile = File(apkDir, asset.name)
                 downloadFile(asset.downloadUrl, apkFile, packageName)
-                _message.value = "下载完成，正在调起安装器…"
-                onDownloaded(apkFile)
+                // 下载完成，记录到已下载列表
+                _downloadedApks.value = _downloadedApks.value + (packageName to apkFile.absolutePath)
+                _message.value = "下载完成，点击「安装」按钮安装"
             } catch (e: Exception) {
                 _message.value = "下载出错: ${e.message}"
             } finally {
                 _isInstalling.value = false
                 _downloadProgress.value = _downloadProgress.value - packageName
+            }
+        }
+    }
+
+    /** 获取已下载的 APK 文件，如果文件不存在则清除记录。 */
+    fun getDownloadedApk(key: String): File? {
+        val path = _downloadedApks.value[key] ?: return null
+        val file = File(path)
+        if (!file.exists()) {
+            _downloadedApks.value = _downloadedApks.value - key
+            return null
+        }
+        return file
+    }
+
+    /** 初始化时扫描已下载的 APK。 */
+    private fun scanDownloadedApks() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val apkDir = File(context.filesDir, "apk")
+            if (!apkDir.exists()) return@launch
+            val map = mutableMapOf<String, String>()
+            // 遍历所有 tracked apps 和 favorites，检查是否有已下载的 APK
+            val allKeys = _trackedApps.value.map { it.packageName } + _favorites.value.map { it.fullName }
+            for (key in allKeys) {
+                val status = _statuses.value[key]
+                val assetName = status?.selectedAsset?.name
+                if (assetName != null) {
+                    val file = File(apkDir, assetName)
+                    if (file.exists()) {
+                        map[key] = file.absolutePath
+                    }
+                }
+            }
+            if (map.isNotEmpty()) {
+                _downloadedApks.value = map
             }
         }
     }
@@ -390,15 +467,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 检查所有已安装收藏项目的更新。 */
     fun checkAllFavoriteUpdates() {
-        // 先刷新已安装应用列表，确保版本信息是最新的
-        refreshInstalledApps()
-        val favorites = _favorites.value.filter { it.installed && !it.ignored }
-        if (favorites.isEmpty()) {
-            _message.value = "没有已安装的收藏项目需要检查"
-            return
-        }
         viewModelScope.launch {
             _isChecking.value = true
+            // 先刷新已安装应用列表，确保版本信息是最新的
+            refreshInstalledApps()
+            // 等待刷新完成
+            kotlinx.coroutines.delay(500)
+            val favorites = _favorites.value.filter { it.installed && !it.ignored }
+            if (favorites.isEmpty()) {
+                _message.value = "没有已安装的收藏项目需要检查"
+                _isChecking.value = false
+                return@launch
+            }
             favorites.forEach { fav ->
                 checkFavoriteOne(fav)
             }
@@ -407,10 +487,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun checkFavoriteOne(favorite: FavoriteProject) {
+        _checkingItems.value = _checkingItems.value + favorite.fullName
         // 如果已安装，先刷新当前版本
         var currentVersion = favorite.currentVersion
         if (favorite.installed && favorite.packageName.isNotBlank()) {
-            val installed = AppScanner.scan(context, includeSystem = false).find { it.packageName == favorite.packageName }
+            val installed = AppScanner.findInstalled(AppScanner.scan(context, includeSystem = false), favorite.packageName)
             if (installed != null) {
                 currentVersion = installed.versionName
                 // 更新收藏记录
@@ -425,7 +506,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val ownerRepo = "${favorite.owner}/${favorite.repo}"
-        val release = GitHubApi.latestRelease(ownerRepo)
+        val release = try {
+            GitHubApi.latestRelease(ownerRepo)
+        } catch (e: Exception) {
+            updateStatus(favorite.fullName, AppUpdateStatus(
+                app = com.github.updater.model.TrackedApp(
+                    packageName = favorite.packageName,
+                    appName = favorite.name,
+                    currentVersion = currentVersion,
+                    currentVersionCode = 0,
+                    repo = ownerRepo
+                ),
+                state = UpdateState.ERROR,
+                errorMessage = "网络错误: ${e.message ?: "请求失败"}"
+            ))
+            return
+        }
         if (release == null) {
             updateStatus(favorite.fullName, AppUpdateStatus(
                 app = com.github.updater.model.TrackedApp(
@@ -436,7 +532,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     repo = ownerRepo
                 ),
                 state = UpdateState.ERROR,
-                errorMessage = "未找到 release 或请求失败"
+                errorMessage = "该仓库没有发布 release"
             ))
             return
         }
@@ -458,14 +554,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             checkedAt = System.currentTimeMillis()
         )
         updateStatus(favorite.fullName, status)
+        _checkingItems.value = _checkingItems.value - favorite.fullName
     }
 
     /** 下载收藏项目的 APK。 */
-    fun downloadFavoriteApk(favorite: FavoriteProject, onDownloaded: (File) -> Unit) {
+    fun downloadFavoriteApk(favorite: FavoriteProject) {
         val status = _statuses.value[favorite.fullName] ?: return
         val asset = status.selectedAsset
         if (asset == null) {
             _message.value = "该版本没有可安装的 APK"
+            return
+        }
+        // 如果已下载且文件还在，直接返回
+        val existing = _downloadedApks.value[favorite.fullName]
+        if (existing != null && File(existing).exists()) {
+            _message.value = "已下载，点击安装即可"
             return
         }
         viewModelScope.launch {
@@ -473,12 +576,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _downloadProgress.value = _downloadProgress.value + (favorite.fullName to 0)
             try {
                 _message.value = "正在下载 ${asset.name}…"
-                val cacheDir = File(context.cacheDir, "apk")
-                if (!cacheDir.exists()) cacheDir.mkdirs()
-                val apkFile = File(cacheDir, asset.name)
+                val apkDir = File(context.filesDir, "apk")
+                if (!apkDir.exists()) apkDir.mkdirs()
+                val apkFile = File(apkDir, asset.name)
                 downloadFile(asset.downloadUrl, apkFile, favorite.fullName)
-                _message.value = "下载完成，正在调起安装器…"
-                onDownloaded(apkFile)
+                // 下载完成，记录到已下载列表
+                _downloadedApks.value = _downloadedApks.value + (favorite.fullName to apkFile.absolutePath)
+                _message.value = "下载完成，点击「安装」按钮安装"
             } catch (e: Exception) {
                 _message.value = "下载出错: ${e.message}"
             } finally {

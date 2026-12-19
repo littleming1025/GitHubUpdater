@@ -52,4 +52,18 @@ object AppScanner {
         currentVersion = app.versionName,
         currentVersionCode = app.versionCode
     )
+
+    /**
+     * 在已安装列表中查找包名匹配的应用。
+     * 先精确匹配；找不到时尝试后缀匹配（存储包名是实际包名的前缀，或反之）。
+     */
+    fun findInstalled(installed: List<InstalledApp>, targetPackage: String): InstalledApp? {
+        // 精确匹配
+        installed.find { it.packageName == targetPackage }?.let { return it }
+        // 后缀匹配：targetPackage 是某个已安装包名的前缀
+        installed.find { it.packageName.startsWith(targetPackage + ".") }?.let { return it }
+        // 反向：某个已安装包名是 targetPackage 的前缀
+        installed.find { targetPackage.startsWith(it.packageName + ".") }?.let { return it }
+        return null
+    }
 }
